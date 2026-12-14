@@ -8,6 +8,10 @@
  * - Play / Pause, frame scrub bar, click-to-NOW snap, and UTC/TPE timestamp telemetry
  */
 
+import { fetchWithTimeout } from '../utils/with-timeout';
+import { CircuitBreaker } from '../utils/circuit-breaker';
+import { startSmartPollLoop, type SmartPollLoopHandle } from '../utils/smart-poll-loop';
+
 export interface RadarFrame {
   time: number;
   path: string;
@@ -23,7 +27,8 @@ export class DopplerRadarLegend {
   private currentFrameIndex: number = 0;
   private isPlaying: boolean = false;
   private playTimer: any = null;
-  private pollTimer: any = null;
+  private pollLoop: SmartPollLoopHandle | null = null;
+  private radarBreaker = new CircuitBreaker<any>({ name: 'rainviewer-radar', maxFailures: 2, cooldownMs: 180_000, cacheTtlMs: 60_000 });
   private playSpeedMs: number = 800; // 800ms per frame
 
   constructor(options?: {
@@ -32,35 +37,42 @@ export class DopplerRadarLegend {
   }) {
     this.onToggleRadar = options?.onToggleRadar;
     this.onFrameChange = options?.onFrameChange;
-    this.fetchRadarFrames();
 
-    // 180-second (3-minute) continuous real-time sync polling
-    this.pollTimer = setInterval(() => {
-      this.fetchRadarFrames();
-    }, 180000);
+    // 180-second (3-minute) visibility-aware real-time sync polling
+    this.pollLoop = startSmartPollLoop(
+      async ({ signal }) => {
+        await this.fetchRadarFrames(signal);
+      },
+      { intervalMs: 180_000, runImmediately: true, pauseWhenHidden: true, refreshOnVisible: true },
+    );
   }
 
-  public async fetchRadarFrames(): Promise<void> {
+  public async fetchRadarFrames(signal?: AbortSignal): Promise<void> {
     try {
-      const res = await fetch('https://api.rainviewer.com/public/weather-maps.json');
-      if (res.ok) {
-        const json = await res.json();
-        if (json.radar && Array.isArray(json.radar.past)) {
-          const wasAtLatest =
-            this.frames.length === 0 || this.currentFrameIndex === this.frames.length - 1;
+      const json = await this.radarBreaker.execute(async () => {
+        const res = await fetchWithTimeout('https://api.rainviewer.com/public/weather-maps.json', {
+          timeoutMs: 10_000,
+          label: 'rainviewer-radar',
+          signal,
+        });
+        if (!res.ok) throw new Error(`RainViewer HTTP ${res.status}`);
+        return res.json();
+      });
+      if (json && json.radar && Array.isArray(json.radar.past)) {
+        const wasAtLatest =
+          this.frames.length === 0 || this.currentFrameIndex === this.frames.length - 1;
 
-          this.frames = json.radar.past.map((f: any) => ({
-            time: f.time,
-            path: f.path,
-          }));
+        this.frames = json.radar.past.map((f: any) => ({
+          time: f.time,
+          path: f.path,
+        }));
 
-          if (this.frames.length > 0) {
-            if (wasAtLatest && !this.isPlaying) {
-              this.currentFrameIndex = this.frames.length - 1; // stay locked on latest real-time scan
-              this.applyCurrentFrame();
-            } else {
-              this.updatePlayerUI();
-            }
+        if (this.frames.length > 0) {
+          if (wasAtLatest && !this.isPlaying) {
+            this.currentFrameIndex = this.frames.length - 1; // stay locked on latest real-time scan
+            this.applyCurrentFrame();
+          } else {
+            this.updatePlayerUI();
           }
         }
       }
@@ -263,10 +275,8 @@ export class DopplerRadarLegend {
 
   public destroy(): void {
     this.pause();
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
+    this.pollLoop?.stop();
+    this.pollLoop = null;
     if (this.container) {
       this.container.remove();
       this.container = null;

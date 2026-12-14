@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { fetchWithTimeout } from '../../utils/with-timeout';
+import { CircuitBreaker } from '../../utils/circuit-breaker';
 import { latLonToVector3 } from '../../utils/coordinates';
 
 export interface EarthquakeItem {
@@ -25,6 +27,7 @@ export class EarthquakeLayer {
   private ripples: RippleAnim[] = [];
   public quakes: EarthquakeItem[] = [];
   private ringGeometry: THREE.RingGeometry;
+  private breaker = new CircuitBreaker<any>({ name: 'usgs-earthquakes', maxFailures: 2, cooldownMs: 180_000, cacheTtlMs: 60_000 });
 
   constructor(earthRadius: number) {
     this.group = new THREE.Group();
@@ -37,9 +40,15 @@ export class EarthquakeLayer {
 
   public async fetchLiveQuakes(): Promise<void> {
     try {
-      const res = await fetch('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson');
-      if (!res.ok) throw new Error(`USGS HTTP ${res.status}`);
-      const data = await res.json();
+      const data = await this.breaker.execute(async () => {
+        const res = await fetchWithTimeout('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson', {
+          timeoutMs: 10_000,
+          label: 'usgs-earthquakes',
+        });
+        if (!res.ok) throw new Error(`USGS HTTP ${res.status}`);
+        return res.json();
+      });
+      if (!data) return;
       
       const items: EarthquakeItem[] = [];
       for (const feature of data.features || []) {

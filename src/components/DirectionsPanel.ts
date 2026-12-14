@@ -8,6 +8,7 @@
  */
 
 import { TAIWAN_LOCATIONS } from './SearchBar';
+import { fetchWithTimeout } from '../utils/with-timeout';
 
 export type TravelMode = 'driving' | 'bike' | 'foot';
 
@@ -224,7 +225,7 @@ export class DirectionsPanel {
     // OpenStreetMap Nominatim Geocoding
     try {
       const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`;
-      const res = await fetch(url, { headers: { 'Accept-Language': 'zh-TW,zh,en' } });
+      const res = await fetchWithTimeout(url, { headers: { 'Accept-Language': 'zh-TW,zh,en' }, timeoutMs: 10_000, label: 'nominatim-geocode' });
       if (res.ok) {
         const list = await res.json();
         if (list.length > 0) {
@@ -266,11 +267,11 @@ export class DirectionsPanel {
         endpoint = `https://routing.openstreetmap.de/routed-foot/route/v1/driving/${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson&steps=true`;
       }
 
-      let res = await fetch(endpoint);
+      let res = await fetchWithTimeout(endpoint, { timeoutMs: 12_000, label: 'osrm-route' });
       if (!res.ok) {
         // Fallback to driving router
         endpoint = `https://router.project-osrm.org/route/v1/driving/${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson&steps=true`;
-        res = await fetch(endpoint);
+        res = await fetchWithTimeout(endpoint, { timeoutMs: 12_000, label: 'osrm-route-fallback' });
       }
 
       const data = await res.json();

@@ -9,6 +9,9 @@ import tectonicPlatesGeoJson from '../data/tectonic-plates.json';
 import { CycloneTracker, type CycloneItem } from './layers/CycloneLayer';
 import { DisasterTracker, type DisasterItem } from './layers/DisasterLayer';
 import { resolveFlightRouteDetails, type FlightRouteDetails } from './FlightTrajectoryHelper';
+import { fetchWithTimeout } from '../utils/with-timeout';
+import { CircuitBreaker } from '../utils/circuit-breaker';
+import { startSmartPollLoop, type SmartPollLoopHandle } from '../utils/smart-poll-loop';
 
 export interface GlobeLayerState {
   cctv: boolean;
@@ -60,15 +63,17 @@ export class GlobeScene {
 
   private allQuakes: EarthquakeItem[] = [];
   private seenQuakeIds = new Set<string>();
-  private quakePollTimer?: number;
+  private quakePollLoop?: SmartPollLoopHandle;
   private shockwaveAnimId?: number;
-  private radarPollTimer?: number;
+  private radarPollLoop?: SmartPollLoopHandle;
+  private quakeBreaker = new CircuitBreaker<any>({ name: 'globe-usgs-quakes', maxFailures: 2, cooldownMs: 180_000, cacheTtlMs: 30_000 });
+  private radarBreaker = new CircuitBreaker<any>({ name: 'globe-rainviewer', maxFailures: 2, cooldownMs: 180_000, cacheTtlMs: 60_000 });
 
   private currentStyle: 'dark' | 'sat' = 'dark';
   private currentProjection: 'globe' | 'mercator' = 'globe';
 
   private flightAnimationTimer?: number;
-  private flightFetchTimer?: number;
+  private flightFetchLoop?: SmartPollLoopHandle;
   private currentFlightRoute?: FlightRouteDetails;
   private flightData: {
     commercial: any[];
@@ -681,13 +686,20 @@ export class GlobeScene {
   }
 
   private startEarthquakePolling(): void {
-    if (this.quakePollTimer) clearInterval(this.quakePollTimer);
-    this.quakePollTimer = window.setInterval(async () => {
-      if (this.isDestroyed) return;
-      try {
-        const res = await fetch('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson');
-        if (!res.ok) return;
-        const rawData = await res.json();
+    this.quakePollLoop?.stop();
+    this.quakePollLoop = startSmartPollLoop(
+      async ({ signal }) => {
+        if (this.isDestroyed) return;
+        const rawData = await this.quakeBreaker.execute(async () => {
+          const res = await fetchWithTimeout('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson', {
+            timeoutMs: 10_000,
+            label: 'usgs-earthquakes',
+            signal,
+          });
+          if (!res.ok) throw new Error(`USGS HTTP ${res.status}`);
+          return res.json();
+        });
+        if (!rawData) return false;
         const features = rawData.features || [];
 
         let hasNew = false;
@@ -739,10 +751,9 @@ export class GlobeScene {
             src.setData({ ...rawData, features: enriched });
           }
         }
-      } catch (err) {
-        console.warn('[GlobeScene] Earthquake telemetry poll error:', err);
-      }
-    }, 30000);
+      },
+      { intervalMs: 30_000, pauseWhenHidden: true, refreshOnVisible: true },
+    );
   }
 
   private createHDPlaneIcon(id: string, color: string, type: 'airliner' | 'fighter' | 'bizjet'): void {
@@ -1062,10 +1073,15 @@ export class GlobeScene {
       this.updateFlightDeadReckoning();
     }, 1500);
 
-    // Periodic telemetry sync every 60s
-    this.flightFetchTimer = window.setInterval(() => {
-      this.fetchFlightsData(baseUrl);
-    }, 60000);
+    // Periodic telemetry sync every 60s (visibility-aware with backoff)
+    this.flightFetchLoop?.stop();
+    this.flightFetchLoop = startSmartPollLoop(
+      async () => {
+        if (this.isDestroyed) return;
+        await this.fetchFlightsData(baseUrl);
+      },
+      { intervalMs: 60_000, pauseWhenHidden: true, refreshOnVisible: true },
+    );
   }
 
   private async fetchFlightsData(baseUrl: string): Promise<void> {
@@ -1615,27 +1631,36 @@ export class GlobeScene {
         });
       }
 
-      // 180s (3-minute) automatic real-time radar polling engine
-      if (this.radarPollTimer) clearInterval(this.radarPollTimer);
-      this.radarPollTimer = window.setInterval(() => {
-        this.refreshLatestDopplerRadar();
-      }, 180000);
+      // 180s (3-minute) visibility-aware real-time radar polling engine
+      this.radarPollLoop?.stop();
+      this.radarPollLoop = startSmartPollLoop(
+        async ({ signal }) => {
+          if (this.isDestroyed) return;
+          await this.refreshLatestDopplerRadar(signal);
+        },
+        { intervalMs: 180_000, pauseWhenHidden: true, refreshOnVisible: true },
+      );
     } catch (e) {
       console.warn('[GlobeScene] Doppler radar initialization error:', e);
     }
   }
 
-  public async refreshLatestDopplerRadar(): Promise<void> {
+  public async refreshLatestDopplerRadar(signal?: AbortSignal): Promise<void> {
     if (!this.map || this.isDestroyed) return;
     try {
-      const res = await fetch('https://api.rainviewer.com/public/weather-maps.json');
-      if (res.ok) {
-        const json = await res.json();
-        if (json.radar && Array.isArray(json.radar.past) && json.radar.past.length > 0) {
-          const latest = json.radar.past[json.radar.past.length - 1];
-          if (latest && latest.path) {
-            this.setDopplerRadarFrame(latest.path);
-          }
+      const json = await this.radarBreaker.execute(async () => {
+        const res = await fetchWithTimeout('https://api.rainviewer.com/public/weather-maps.json', {
+          timeoutMs: 10_000,
+          label: 'rainviewer-radar',
+          signal,
+        });
+        if (!res.ok) throw new Error(`RainViewer HTTP ${res.status}`);
+        return res.json();
+      });
+      if (json && json.radar && Array.isArray(json.radar.past) && json.radar.past.length > 0) {
+        const latest = json.radar.past[json.radar.past.length - 1];
+        if (latest && latest.path) {
+          this.setDopplerRadarFrame(latest.path);
         }
       }
     } catch (e) {
@@ -2989,9 +3014,9 @@ export class GlobeScene {
     this.isDestroyed = true;
     this.setAutoRotate(false);
     if (this.flightAnimationTimer) clearInterval(this.flightAnimationTimer);
-    if (this.flightFetchTimer) clearInterval(this.flightFetchTimer);
-    if (this.quakePollTimer) clearInterval(this.quakePollTimer);
-    if (this.radarPollTimer) clearInterval(this.radarPollTimer);
+    this.flightFetchLoop?.stop();
+    this.quakePollLoop?.stop();
+    this.radarPollLoop?.stop();
     if (this.shockwaveAnimId) cancelAnimationFrame(this.shockwaveAnimId);
     this.previewManager?.destroy();
     window.removeEventListener('resize', this.onResize);

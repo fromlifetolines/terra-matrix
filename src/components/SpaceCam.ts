@@ -3,6 +3,8 @@
  * 24/7 downlink from cameras mounted outside the International Space Station.
  */
 
+import { buildYouTubeEmbedUrl } from '../services/live-video';
+
 export interface SpaceFeed {
   id: string;
   label: string;
@@ -34,15 +36,15 @@ export const SPACE_FEEDS: SpaceFeed[] = [
 const ORBIT_ALT_KM = 408;
 
 function buildEmbedSrc(videoId: string, big: boolean): string {
-  const params = new URLSearchParams({
-    autoplay: '1',
-    mute: '1',
-    playsinline: '1',
-    modestbranding: '1',
-    rel: '0',
-  });
-  if (big) params.set('vq', 'hd1080');
-  return `https://www.youtube-nocookie.com/embed/${videoId}?${params.toString()}`;
+  return buildYouTubeEmbedUrl(
+    { kind: 'video', videoId },
+    {
+      autoplay: true,
+      muted: true,
+      controls: true,
+      quality: big ? 'hd1080' : undefined,
+    },
+  );
 }
 
 export class SpaceCamPanel {
@@ -91,7 +93,8 @@ export class SpaceCamPanel {
             src="${buildEmbedSrc(this.currentFeed.videoId, false)}"
             title="ISS Live — ${this.currentFeed.label}"
             frameborder="0"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
             allowfullscreen
           ></iframe>
         </div>
@@ -177,7 +180,8 @@ export class SpaceCamPanel {
             src="${buildEmbedSrc(this.currentFeed.videoId, true)}"
             title="ISS Live 4K Expanded"
             frameborder="0"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
             allowfullscreen
           ></iframe>
         </div>

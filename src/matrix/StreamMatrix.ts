@@ -1,4 +1,10 @@
 import { DEFAULT_MATRIX_CHANNELS, CCTV_PRESETS, type CCTVPoint } from '../data/cctv-presets';
+import { loadJsonStorage, saveJsonStorage } from '../utils/safe-storage';
+import {
+  mountResilientYouTube,
+  parseLiveCandidate,
+  type MountedYouTubeHandle,
+} from '../services/live-video';
 
 export const GRID_LAYOUTS = ['1x1', '1x2', '2x2', '2x3', '2x4', '3x3', '3x4', '4x4', '4x6', 'auto'] as const;
 export type MatrixGridLayout = typeof GRID_LAYOUTS[number] | 'auto';
@@ -7,6 +13,8 @@ export interface MatrixChannel {
   id: string;
   name: string;
   videoId?: string;
+  fallbackIds?: string[];
+  channelId?: string;
   feed_url?: string;
   city?: string;
   country?: string;
@@ -15,12 +23,19 @@ export interface MatrixChannel {
 const STORAGE_CHANNELS_KEY = 'terra_matrix_channels_v6';
 const STORAGE_LAYOUT_KEY = 'terra_matrix_layout_v6';
 
-// Known dead/broken YouTube video IDs to automatically filter out
+// Known dead/broken/unembeddable YouTube video IDs to automatically filter out
 const KNOWN_DEAD_VIDEOS = new Set([
   'WcMi5QCMKWI', 'Q5o_Y-f4Ees', 'hRwsYAXX-ug', '_bqSC_1QG5U', '7tygT_AEaUY',
   'oT06aeCSCbU', 'Pmt2TXVz7Ks', 'Rx7TjC0YGXQ', 'n8V3DKIZ2Rw', 'B_bpRfB5MJk',
   'k3rz4mLI__Y', 'RRk98xO-k6A', 'cGWJk46G2JE', 'SiSnNxIHe3w', '_VUoLPJN7Yk',
-  'TL8MMGiF0hA', '_GDAswKx6Cg', '7pcL-0Wo77U', 'xL0ch83RAK8'
+  'TL8MMGiF0hA', '_GDAswKx6Cg', '7pcL-0Wo77U', 'xL0ch83RAK8',
+  '-8I5jHwDKZg', '-mwsrFbNKqA', '03pYP2Nmreo', '0v8x5wyXeB8', '1-iS7LArMPA',
+  '1IJB-QjOzvM', '4993sBLAzGA', '49CcWK-UqDQ', '5dsrqrzTPEo', '8H3nRCFVR6Y',
+  '8YrRACoeqKs', 'G8RIAgPxaMc', 'JQ_jwk_7OVE', 'LGuktGeHQxI', 'LIHPWcyaDqY',
+  'PdX18mxuYRE', 'SX90gCtF3bY', 'TSISjkPA-E0', 'V0p9u7N_Jj0', 'W3A3gCqj7bY',
+  'XWq5kBlakcQ', '_HetAfMZqIg', 'czJhGgFsp38', 'eJ7ZkQ5TC08', 'i2PpmC1IeKk',
+  'o3C_VwQ_aIo', 'p39VVXzGdwI', 'qUf4uU8R33E', 'rL5YKnxBudA', 'u31qwQUeGuM',
+  'uwuQyyxiaHI', 'yl9fSwJNJ8U', 'z2QHM5P_xs4',
 ]);
 
 export class StreamMatrix {
@@ -30,6 +45,7 @@ export class StreamMatrix {
   private soloChannelId: string | null = null;
   private fullscreenTileId: string | null = null;
   private editingChannelId: string | null = null;
+  private mountedPlayers = new Map<string, MountedYouTubeHandle>();
 
   public isFullscreenMode = false;
   public onToggleFullscreen?: () => void;
@@ -39,6 +55,18 @@ export class StreamMatrix {
     this.container = container;
     this.loadState();
     this.render();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          this.mountedPlayers.forEach((h) => h.setPaused(true));
+        } else {
+          this.mountedPlayers.forEach((h, id) => {
+            h.setPaused(false);
+            h.setMuted(this.soloChannelId !== id);
+          });
+        }
+      });
+    }
   }
 
   private loadState(): void {
@@ -52,20 +80,34 @@ export class StreamMatrix {
       if (savedChannels) {
         let parsed: MatrixChannel[] = JSON.parse(savedChannels);
 
-        // Filter out all dead feeds
-        parsed = parsed.filter(
-          (ch) => !ch.videoId || !KNOWN_DEAD_VIDEOS.has(ch.videoId)
-        );
-
-        // Auto-migrate legacy channel IDs to 100% verified working streams
+        // Auto-migrate legacy channel IDs to verified working streams BEFORE dead-video filtering
         parsed = parsed.map((ch) => {
           if (ch.id === 'tokyo-shibuya' || ch.name.includes('澀谷') || ch.name.includes('Shibuya')) {
             return {
               id: 'jp-tokyo-shibuya-scramble',
               name: '東京澀谷站前十字路口 24H 實況 4K (Shibuya Crossing Live)',
               videoId: 'dfVK7ld38Ys',
+              fallbackIds: ['d1JuNg7knNo', '_k-5U7IeK8g'],
               city: 'Tokyo',
               country: 'Japan',
+            };
+          }
+          if (ch.id === 'us-nyc-times-square' || ch.videoId === 'eJ7ZkQ5TC08' || ch.videoId === 'JQ_jwk_7OVE') {
+            return {
+              id: 'us-nyc-times-square',
+              name: '紐約時代廣場 4K 實況 (Times Square NYC 4K 🔴)',
+              videoId: 'VGnFLdQW39A',
+              city: 'New York',
+              country: 'USA',
+            };
+          }
+          if (ch.id === 'fr-paris-eiffel' || ch.videoId === '5dsrqrzTPEo') {
+            return {
+              id: 'fr-paris-eiffel',
+              name: '法國巴黎 聖心堂與蒙馬特高地 24/7 實況 (Paris Sacré-Cœur 🔴)',
+              videoId: '-xzg3wujOVM',
+              city: 'Paris',
+              country: 'France',
             };
           }
           if (ch.id === 'dw-news' || ch.name.includes('DW News')) {
@@ -89,12 +131,19 @@ export class StreamMatrix {
           return ch;
         });
 
+        // Filter out all dead feeds
+        parsed = parsed.filter(
+          (ch) => !ch.videoId || !KNOWN_DEAD_VIDEOS.has(ch.videoId)
+        );
+
         // Ensure default verified channels if list is sparse
         if (parsed.length < 4) {
-          this.channels = DEFAULT_MATRIX_CHANNELS.map((c) => ({
+          this.channels = DEFAULT_MATRIX_CHANNELS.filter(Boolean).map((c) => ({
             id: c.id,
             name: c.name,
             videoId: c.videoId,
+            fallbackIds: c.fallbackIds,
+            channelId: c.channelId,
             feed_url: c.stream_url || c.feed_url,
             city: c.city,
             country: c.country,
@@ -103,10 +152,12 @@ export class StreamMatrix {
           this.channels = parsed;
         }
       } else {
-        this.channels = DEFAULT_MATRIX_CHANNELS.map((c) => ({
+        this.channels = DEFAULT_MATRIX_CHANNELS.filter(Boolean).map((c) => ({
           id: c.id,
           name: c.name,
           videoId: c.videoId,
+          fallbackIds: c.fallbackIds,
+          channelId: c.channelId,
           feed_url: c.stream_url || c.feed_url,
           city: c.city,
           country: c.country,
@@ -131,11 +182,11 @@ export class StreamMatrix {
   }
 
   private saveState(): void {
+    saveJsonStorage(STORAGE_CHANNELS_KEY, this.channels);
     try {
-      localStorage.setItem(STORAGE_CHANNELS_KEY, JSON.stringify(this.channels));
       localStorage.setItem(STORAGE_LAYOUT_KEY, this.currentLayout);
     } catch (e) {
-      console.warn('[StreamMatrix] Failed to save state:', e);
+      console.warn('[StreamMatrix] Failed to save layout:', e);
     }
   }
 
@@ -250,23 +301,9 @@ export class StreamMatrix {
     } else {
       this.soloChannelId = channelId;
       this.channels.forEach((c) => {
-        const iframe = document.getElementById(`iframe-${c.id}`) as HTMLIFrameElement | null;
-        if (!iframe || !iframe.contentWindow) return;
-
-        if (c.id === channelId) {
-          iframe.contentWindow.postMessage(
-            JSON.stringify({ event: 'command', func: 'unMute', args: '' }),
-            '*'
-          );
-          iframe.contentWindow.postMessage(
-            JSON.stringify({ event: 'command', func: 'setVolume', args: [100] }),
-            '*'
-          );
-        } else {
-          iframe.contentWindow.postMessage(
-            JSON.stringify({ event: 'command', func: 'mute', args: '' }),
-            '*'
-          );
+        const handle = this.mountedPlayers.get(c.id);
+        if (handle) {
+          handle.setMuted(c.id !== channelId);
         }
       });
     }
@@ -274,15 +311,7 @@ export class StreamMatrix {
   }
 
   private muteAllIframes(): void {
-    this.channels.forEach((c) => {
-      const iframe = document.getElementById(`iframe-${c.id}`) as HTMLIFrameElement | null;
-      if (iframe && iframe.contentWindow) {
-        iframe.contentWindow.postMessage(
-          JSON.stringify({ event: 'command', func: 'mute', args: '' }),
-          '*'
-        );
-      }
-    });
+    this.mountedPlayers.forEach((handle) => handle.setMuted(true));
   }
 
   private updateAudioButtonsUI(): void {
@@ -309,33 +338,17 @@ export class StreamMatrix {
   }
 
   public parseInputToVideoId(input: string): string | null {
-    const trimmed = input.trim();
-    if (!trimmed) return null;
-
-    if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) {
-      return trimmed;
-    }
-
-    try {
-      const url = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
-      if (url.hostname.includes('youtube.com')) {
-        const v = url.searchParams.get('v');
-        if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
-        const parts = url.pathname.split('/').filter(Boolean);
-        if (parts[0] === 'live' && parts[1]) return parts[1];
-        if (parts[0] === 'embed' && parts[1]) return parts[1];
-      } else if (url.hostname.includes('youtu.be')) {
-        const id = url.pathname.slice(1);
-        if (/^[a-zA-Z0-9_-]{11}$/.test(id)) return id;
-      }
-    } catch {
-      // URL parse fallback
-    }
-
+    const candidate = parseLiveCandidate(input);
+    if (!candidate) return null;
+    if (candidate.kind === 'video') return candidate.videoId;
+    if (candidate.kind === 'channel') return candidate.channelId;
     return null;
   }
 
   public render(): void {
+    this.mountedPlayers.forEach((handle) => handle.destroy());
+    this.mountedPlayers.clear();
+
     const activeChannels = this.fullscreenTileId
       ? this.channels.filter((c) => c.id === this.fullscreenTileId)
       : this.channels;
@@ -447,15 +460,8 @@ export class StreamMatrix {
                   <!-- Video / Image Stream Wrapper -->
                   <div class="tile-frame-wrapper">
                     ${
-                      ch.videoId
-                        ? `<iframe
-                            id="iframe-${ch.id}"
-                            src="https://www.youtube-nocookie.com/embed/${ch.videoId}?autoplay=1&mute=1&enablejsapi=1"
-                            title="${ch.name}"
-                            frameborder="0"
-                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                            allowfullscreen
-                          ></iframe>`
+                      ch.videoId || ch.channelId
+                        ? `<div id="yt-host-${ch.id}" style="width: 100%; height: 100%;"></div>`
                         : ch.feed_url
                         ? `<img
                             src="${resolveFeedUrl(ch.feed_url)}"
@@ -483,6 +489,24 @@ export class StreamMatrix {
     `;
 
     this.bindEvents();
+
+    activeChannels.forEach((ch) => {
+      if (ch.videoId || ch.channelId) {
+        const host = this.container.querySelector(`#yt-host-${ch.id}`) as HTMLElement | null;
+        if (host) {
+          const handle = mountResilientYouTube(host, ch.videoId, {
+            title: ch.name,
+            iframeId: `iframe-${ch.id}`,
+            autoplay: true,
+            muted: this.soloChannelId !== ch.id,
+            controls: true,
+            fallbackIds: ch.fallbackIds,
+            channelId: ch.channelId,
+          });
+          this.mountedPlayers.set(ch.id, handle);
+        }
+      }
+    });
   }
 
   private bindEvents(): void {

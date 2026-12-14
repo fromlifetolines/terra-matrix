@@ -11,6 +11,7 @@
 
 import Hls from 'hls.js';
 import { resolveMediaUrl, freshen } from '../globe/CctvPreviews';
+import { mountResilientYouTube, type MountedYouTubeHandle } from '../services/live-video';
 
 export class CctvExpandedModal {
   private container: HTMLElement | null = null;
@@ -18,6 +19,7 @@ export class CctvExpandedModal {
   private refreshTimer?: number;
   private progressTimer?: number;
   private hlsInstance: Hls | null = null;
+  private ytHandle: MountedYouTubeHandle | null = null;
   private isLiveUpdating = true;
   private onFocusCamera?: (lat: number, lng: number) => void;
 
@@ -107,17 +109,8 @@ export class CctvExpandedModal {
           </div>
 
           ${
-            isYouTube && videoId
-              ? `
-              <iframe
-                src="https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&mute=1&playsinline=1&modestbranding=1&rel=0"
-                title="${cam.name}"
-                frameborder="0"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-                allowfullscreen
-                class="cctv-modal-iframe"
-              ></iframe>
-            `
+            isYouTube && (videoId || cam.channelId)
+              ? `<div id="cctv-modal-yt-host" class="cctv-modal-iframe" style="width:100%;height:100%;"></div>`
               : isHls
               ? `
               <div class="cctv-modal-img-container">
@@ -213,6 +206,22 @@ export class CctvExpandedModal {
       });
     }
 
+    // Branch 0: Resilient YouTube Player
+    if (isYouTube && (videoId || cam.channelId)) {
+      const ytHost = modal.querySelector<HTMLElement>('#cctv-modal-yt-host');
+      if (ytHost) {
+        this.ytHandle = mountResilientYouTube(ytHost, videoId, {
+          title: cam.name || 'Live Stream',
+          iframeClass: 'cctv-modal-iframe',
+          autoplay: true,
+          muted: true,
+          controls: true,
+          fallbackIds: cam.fallbackIds,
+          channelId: cam.channelId,
+        });
+      }
+    }
+
     // Branch A: HLS Video Player
     if (isHls && videoEl && streamUrl) {
       if (Hls.isSupported()) {
@@ -251,6 +260,10 @@ export class CctvExpandedModal {
                 console.warn('[CCTV HLS] Unrecoverable error:', data);
                 if (fallbackEl) fallbackEl.style.display = 'flex';
                 this.destroyHls();
+    if (this.ytHandle) {
+      this.ytHandle.destroy();
+      this.ytHandle = null;
+    }
                 break;
             }
           }
@@ -360,6 +373,10 @@ export class CctvExpandedModal {
     }
 
     this.destroyHls();
+    if (this.ytHandle) {
+      this.ytHandle.destroy();
+      this.ytHandle = null;
+    }
 
     // Release video element resources
     if (this.container) {

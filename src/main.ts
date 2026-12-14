@@ -1,4 +1,11 @@
 import './styles/main.css';
+
+// Global resilience guards: prevent transient third-party/network rejections from crashing the UI
+if (typeof window !== 'undefined') {
+  window.addEventListener('unhandledrejection', (event) => {
+    console.warn('[TerraMatrix] Unhandled promise rejection:', event.reason);
+  });
+}
 import { GlobeScene } from './globe/GlobeScene';
 import { StreamMatrix } from './matrix/StreamMatrix';
 import { SpaceCamPanel } from './components/SpaceCam';

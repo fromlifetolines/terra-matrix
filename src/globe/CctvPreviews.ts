@@ -2,6 +2,7 @@ import type { Map as MlMap } from 'maplibre-gl';
 import Hls from 'hls.js';
 import { layoutTile, tileHeight, tilesOverlap, type TileGeometry } from './tile-layout';
 import type { CctvCamera } from '../data/cctv-cameras';
+import { buildYouTubeEmbedUrl } from '../services/live-video';
 
 const MIN_ZOOM = 10;
 const MAX_TILES = 8;
@@ -202,12 +203,13 @@ export class CctvPreviewsManager {
         mediaHtml = `
           <div class="cctv-tile-media" style="height: ${GEOM.imageHeight}px; position: relative; overflow: hidden; background: #000;">
             <iframe
-              src="https://www.youtube-nocookie.com/embed/${ytVideoId}?autoplay=1&mute=1&controls=0&modestbranding=1&playsinline=1&rel=0&showinfo=0&loop=1&enablejsapi=1"
+              src="${buildYouTubeEmbedUrl({ kind: 'video', videoId: ytVideoId }, { autoplay: true, muted: true, controls: false })}"
               title="${cam.name}"
               frameborder="0"
+              referrerpolicy="strict-origin-when-cross-origin"
               class="cctv-tile-live-iframe"
               loading="lazy"
-              allow="autoplay; encrypted-media"
+              allow="autoplay; encrypted-media; web-share"
             ></iframe>
             <span class="cctv-tile-live-badge"><span class="cctv-label-dot" style="background:#ef4444;box-shadow:0 0 6px #ef4444;"></span> LIVE STREAM</span>
             <div class="cctv-tile-fallback" id="cctv-fb-${cam.id}" style="display:none;">

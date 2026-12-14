@@ -25,3 +25,11 @@ dist-ssr
 
 # Temporary source clone
 worldmonitor_src
+
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*
